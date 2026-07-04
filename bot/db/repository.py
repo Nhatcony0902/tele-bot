@@ -1,0 +1,107 @@
+"""Thin async CRUD helpers.
+
+Only implements what Phase 0 needs: `get_or_create_user` for the `/start` handler,
+plus `create_medication` / `add_dose_time` / `delete_medication` so
+`tests/test_repository.py` can prove the DB-level cascade delete works. No generic
+base-repository abstraction and no CRUD for tables nothing touches yet (YAGNI) —
+more methods land alongside the handlers that need them.
+"""
+
+from dataclasses import dataclass, field
+from datetime import date, time
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from bot.db.models import DoseTime, Medication, Prescription, User
+
+
+async def get_or_create_user(session: AsyncSession, chat_id: int) -> User:
+    """Return the User for `chat_id`, creating it (with default timezone) if absent."""
+    result = await session.execute(select(User).where(User.telegram_chat_id == chat_id))
+    user = result.scalar_one_or_none()
+    if user is not None:
+        return user
+
+    user = User(telegram_chat_id=chat_id)
+    session.add(user)
+    await session.commit()
+    await session.refresh(user)
+    return user
+
+
+async def create_medication(session: AsyncSession, user_id: int, name: str, **kwargs) -> Medication:
+    """Create and persist a Medication for `user_id`."""
+    medication = Medication(user_id=user_id, name=name, **kwargs)
+    session.add(medication)
+    await session.commit()
+    await session.refresh(medication)
+    return medication
+
+
+async def add_dose_time(session: AsyncSession, medication_id: int, time_of_day: time) -> DoseTime:
+    """Create and persist a DoseTime for `medication_id`."""
+    dose_time = DoseTime(medication_id=medication_id, time_of_day=time_of_day)
+    session.add(dose_time)
+    await session.commit()
+    await session.refresh(dose_time)
+    return dose_time
+
+
+async def delete_medication(session: AsyncSession, medication_id: int) -> None:
+    """Delete a Medication by id. Child DoseTimes cascade at the database level."""
+    medication = await session.get(Medication, medication_id)
+    if medication is not None:
+        await session.delete(medication)
+        await session.commit()
+
+
+@dataclass
+class MedicationSpec:
+    """Resolved, DB-ready medication (handler maps ExtractedMedication -> this,
+    including concrete dose_times). Keeps repository free of the pydantic schema."""
+
+    name: str
+    dosage: str | None = None
+    meal_relation: str | None = None
+    duration_days: int | None = None
+    start_date: date | None = None
+    notes: str | None = None
+    dose_times: list[time] = field(default_factory=list)
+
+
+async def create_prescription_with_medications(
+    session: AsyncSession,
+    user_id: int,
+    prescribed_date: date | None,
+    doctor_note: str | None,
+    medications: list[MedicationSpec],
+) -> Prescription:
+    """Atomically create a Prescription (status defaults to 'pending_confirm') with its
+    Medication rows and each medication's DoseTime rows, in a single commit. Returns the
+    refreshed Prescription."""
+    prescription = Prescription(
+        user_id=user_id,
+        prescribed_date=prescribed_date,
+        doctor_note=doctor_note,
+    )
+    prescription.medications = [
+        Medication(
+            user_id=user_id,
+            name=spec.name,
+            dosage=spec.dosage,
+            meal_relation=spec.meal_relation,
+            duration_days=spec.duration_days,
+            start_date=spec.start_date,
+            notes=spec.notes,
+            dose_times=[DoseTime(time_of_day=time_of_day) for time_of_day in spec.dose_times],
+        )
+        for spec in medications
+    ]
+
+    session.add(prescription)
+    await session.commit()
+    await session.refresh(prescription, attribute_names=["medications"])
+    for medication in prescription.medications:
+        await session.refresh(medication, attribute_names=["dose_times"])
+    return prescription

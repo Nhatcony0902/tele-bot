@@ -1,0 +1,8 @@
+python-telegram-bot>=22,<23
+SQLAlchemy>=2.0.51,<2.1
+aiosqlite>=0.22
+alembic>=1.13
+pydantic-settings>=2.5
+anthropic>=0.40
+pytest>=8
+pytest-asyncio>=0.24
