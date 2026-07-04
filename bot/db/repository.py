@@ -10,8 +10,9 @@ more methods land alongside the handlers that need them.
 from dataclasses import dataclass, field
 from datetime import date, time
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from bot.db.models import DoseTime, Medication, Prescription, User
 
@@ -104,4 +105,52 @@ async def create_prescription_with_medications(
     await session.refresh(prescription, attribute_names=["medications"])
     for medication in prescription.medications:
         await session.refresh(medication, attribute_names=["dose_times"])
+    return prescription
+
+
+async def get_prescription_with_medications(
+    session: AsyncSession, prescription_id: int
+) -> Prescription | None:
+    """Load a Prescription by id with its `user` and `medications` eager-loaded.
+
+    Eager-loads `user` so the callback handler can enforce ownership (D2) and
+    `medications` so a discard can flip is_active without a lazy-load on the async
+    session. Returns None if no such prescription exists (handler → neutral answer)."""
+    result = await session.execute(
+        select(Prescription)
+        .where(Prescription.id == prescription_id)
+        .options(selectinload(Prescription.user), selectinload(Prescription.medications))
+    )
+    return result.scalar_one_or_none()
+
+
+async def confirm_prescription(session: AsyncSession, prescription_id: int) -> Prescription | None:
+    """Flip status pending_confirm -> confirmed and commit. Returns the refreshed
+    Prescription, or None if not found. Does NOT schedule anything (Phase 3/4)."""
+    prescription = await session.get(Prescription, prescription_id)
+    if prescription is None:
+        return None
+    prescription.status = "confirmed"
+    await session.commit()
+    await session.refresh(prescription)
+    return prescription
+
+
+async def discard_prescription(session: AsyncSession, prescription_id: int) -> Prescription | None:
+    """Soft-delete: status -> discarded AND is_active=False on every child Medication,
+    in one commit. Returns the refreshed Prescription, or None if not found.
+
+    The Prescription.medications relationship has no cascade for is_active, so the
+    child update is an explicit bulk UPDATE. Nothing is physically deleted (auditable)."""
+    prescription = await session.get(Prescription, prescription_id)
+    if prescription is None:
+        return None
+    prescription.status = "discarded"
+    await session.execute(
+        update(Medication)
+        .where(Medication.prescription_id == prescription_id)
+        .values(is_active=False)
+    )
+    await session.commit()
+    await session.refresh(prescription)
     return prescription

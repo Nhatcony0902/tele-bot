@@ -15,6 +15,7 @@ from telegram.ext import ContextTypes
 from bot.db.repository import MedicationSpec, create_prescription_with_medications, get_or_create_user
 from bot.db.session import AsyncSessionLocal
 from bot.db.models import Prescription
+from bot.handlers.confirm import build_confirm_keyboard
 from bot.schemas.prescription import ExtractedMedication
 from bot.services.vision_extractor import VisionExtractionError, extract_prescription
 
@@ -107,7 +108,7 @@ def format_summary(prescription: Prescription) -> str:
         lines.append(" ".join(parts))
 
     lines.append("")
-    lines.append("Reply to confirm — buttons coming soon.")
+    lines.append("Tap a button below to confirm, edit, or discard.")
     return "\n".join(lines)
 
 
@@ -159,7 +160,10 @@ async def handle_prescription_photo(update: Update, context: ContextTypes.DEFAUL
                 specs,
             )
 
-        await update.message.reply_text(format_summary(prescription))
+        await update.message.reply_text(
+            format_summary(prescription),
+            reply_markup=build_confirm_keyboard(prescription.id),
+        )
     except Exception:  # noqa: BLE001 -- last-resort guard, task req #6
         logger.exception("Unexpected error handling prescription photo for chat %s", chat_id)
         try:
