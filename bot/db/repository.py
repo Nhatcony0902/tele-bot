@@ -10,7 +10,7 @@ more methods land alongside the handlers that need them.
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -255,3 +255,63 @@ async def mark_dose_missed(session: AsyncSession, dose_log_id: int) -> DoseLog |
     if result.rowcount == 0:
         return None
     return await session.get(DoseLog, dose_log_id)
+
+
+@dataclass
+class MedicationAdherence:
+    """One medication's resolved-dose tally over the stats window. Percentages are
+    computed at the format site (handlers/stats.py) -- no derived field is stored."""
+
+    name: str
+    taken: int
+    missed: int
+
+
+@dataclass
+class AdherenceStats:
+    """Adherence result for one user over one window. `per_medication` holds ONLY
+    medications with >=1 resolved (taken/missed) log in the window, ordered by name;
+    an empty list means 'no data yet'. Overall totals are summed at the format site
+    from per_medication (SSOT -- not stored here, no derived field)."""
+
+    per_medication: list[MedicationAdherence]
+
+
+async def get_adherence_stats(
+    session: AsyncSession,
+    user_id: int,
+    window_start: datetime,
+    window_end: datetime,
+) -> AdherenceStats:
+    """Aggregate taken/missed DoseLog counts for `user_id` over DoseLog.scheduled_at
+    in the half-open interval [window_start, window_end).
+
+    Counts ONLY status in ('taken','missed') -- pending/skipped are excluded from
+    both numerator and denominator (task-fixed adherence formula). Groups by
+    Medication.id so a medication appears iff it has >=1 resolved log in the window
+    (meds with only pending/skipped logs are naturally absent -- avoids a confusing
+    0/0). Scoped to Medication.user_id == user_id so one user never sees another's
+    adherence (plan R2). Returns per_medication ordered by medication name."""
+    result = await session.execute(
+        select(Medication.id, Medication.name, DoseLog.status, func.count())
+        .join(DoseTime, DoseTime.medication_id == Medication.id)
+        .join(DoseLog, DoseLog.dose_time_id == DoseTime.id)
+        .where(
+            Medication.user_id == user_id,
+            DoseLog.scheduled_at >= window_start,
+            DoseLog.scheduled_at < window_end,
+            DoseLog.status.in_(("taken", "missed")),
+        )
+        .group_by(Medication.id, DoseLog.status)
+        .order_by(Medication.name)
+    )
+
+    tallies: dict[int, MedicationAdherence] = {}
+    for med_id, name, status, count in result.all():
+        entry = tallies.setdefault(med_id, MedicationAdherence(name=name, taken=0, missed=0))
+        if status == "taken":
+            entry.taken = count
+        else:  # "missed" -- the only other status the WHERE clause admits
+            entry.missed = count
+
+    return AdherenceStats(per_medication=list(tallies.values()))
