@@ -8,13 +8,13 @@ more methods land alongside the handlers that need them.
 """
 
 from dataclasses import dataclass, field
-from datetime import date, time
+from datetime import date, datetime, time
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from bot.db.models import DoseTime, Medication, Prescription, User
+from bot.db.models import DoseLog, DoseTime, Medication, Prescription, User
 
 
 async def get_or_create_user(session: AsyncSession, chat_id: int) -> User:
@@ -171,3 +171,87 @@ async def discard_prescription(session: AsyncSession, prescription_id: int) -> P
     await session.commit()
     await session.refresh(prescription)
     return prescription
+
+
+async def get_dose_time_for_reminder(
+    session: AsyncSession, dose_time_id: int
+) -> DoseTime | None:
+    """Load a DoseTime with its `medication` and that medication's `user` eager-loaded,
+    for `fire_dose_reminder` to build + address the reminder message.
+
+    Eager-loads medication (name/dosage/meal_relation/is_active) and user
+    (telegram_chat_id) so the fire job never lazy-loads on its own session.
+    Returns None if the DoseTime no longer exists (fire -> defensive no-op)."""
+    result = await session.execute(
+        select(DoseTime)
+        .where(DoseTime.id == dose_time_id)
+        .options(selectinload(DoseTime.medication).selectinload(Medication.user))
+    )
+    return result.scalar_one_or_none()
+
+
+async def create_dose_log(
+    session: AsyncSession, dose_time_id: int, scheduled_at: datetime
+) -> DoseLog:
+    """Create and persist a DoseLog for one fire (status defaults to 'pending')."""
+    dose_log = DoseLog(dose_time_id=dose_time_id, scheduled_at=scheduled_at)
+    session.add(dose_log)
+    await session.commit()
+    await session.refresh(dose_log)
+    return dose_log
+
+
+async def get_dose_log(session: AsyncSession, dose_log_id: int) -> DoseLog | None:
+    """Load a DoseLog by id (no eager relationships). Used by `check_missed_dose`
+    for its status re-check. Returns None if absent."""
+    return await session.get(DoseLog, dose_log_id)
+
+
+async def get_dose_log_with_owner(
+    session: AsyncSession, dose_log_id: int
+) -> DoseLog | None:
+    """Load a DoseLog with `dose_time -> medication -> user` eager-loaded, so the
+    Taken-button handler can enforce chat-id ownership (D1=A) without a lazy-load.
+    Returns None if absent (handler -> neutral answer)."""
+    result = await session.execute(
+        select(DoseLog)
+        .where(DoseLog.id == dose_log_id)
+        .options(
+            selectinload(DoseLog.dose_time)
+            .selectinload(DoseTime.medication)
+            .selectinload(Medication.user)
+        )
+    )
+    return result.scalar_one_or_none()
+
+
+async def mark_dose_taken(session: AsyncSession, dose_log_id: int) -> DoseLog | None:
+    """Flip a DoseLog to status 'taken' with taken_at=now and commit. Returns the
+    refreshed DoseLog, or None if not found. Caller (handler) does the idempotency
+    guard (only calls this when status == 'pending')."""
+    dose_log = await session.get(DoseLog, dose_log_id)
+    if dose_log is None:
+        return None
+    dose_log.status = "taken"
+    dose_log.taken_at = datetime.now()
+    await session.commit()
+    await session.refresh(dose_log)
+    return dose_log
+
+
+async def mark_dose_missed(session: AsyncSession, dose_log_id: int) -> DoseLog | None:
+    """Atomically flip a DoseLog 'pending' -> 'missed' via a single conditional UPDATE
+    (status is part of the WHERE clause, not a separate Python-side re-check) -- this
+    closes the TOCTOU race against a concurrent Taken tap (plan R2): if another commit
+    already moved status away from 'pending' between the caller's read and this call,
+    the UPDATE matches zero rows and is a no-op rather than overwriting it. Returns the
+    refreshed DoseLog if the flip took effect, or None if absent OR no longer pending."""
+    result = await session.execute(
+        update(DoseLog)
+        .where(DoseLog.id == dose_log_id, DoseLog.status == "pending")
+        .values(status="missed")
+    )
+    await session.commit()
+    if result.rowcount == 0:
+        return None
+    return await session.get(DoseLog, dose_log_id)

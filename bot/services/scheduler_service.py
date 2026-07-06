@@ -12,22 +12,32 @@ picklable primitives only (dose_time_id: int) -- never a lambda/bound method, an
 never the Application or an ORM object.
 
 Non-goals (enforced, mirrors handlers/confirm.py): imports NOTHING from
-bot/services/notifier.py or bot/handlers/stats.py. `fire_dose_reminder` is a
-LOGGING-ONLY stub -- Phase 4 fills in the body (send the Telegram message + the
-"Taken" button + DoseLog acknowledgment). That stub is the single Phase-4 seam.
+bot/services/notifier.py or bot/handlers/stats.py at module top. `fire_dose_reminder`
+(Phase 4) creates the DoseLog, sends the reminder, and schedules the missed-check
+follow-up -- the notifier is reached via a DEFERRED import inside the function body
+(the sanctioned Phase-4 seam-fill), keeping this module's top-level import list free
+of a hard notifier dependency.
 """
 
 import logging
 from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 from apscheduler.jobstores.base import JobLookupError
 from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.date import DateTrigger
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.config import settings
-from bot.db.repository import get_prescription_for_scheduling
+from bot.db.repository import (
+    create_dose_log,
+    get_dose_time_for_reminder,
+    get_prescription_for_scheduling,
+    mark_dose_missed,
+)
+from bot.db.session import AsyncSessionLocal
 
 logger = logging.getLogger(__name__)
 
@@ -58,13 +68,66 @@ def shutdown_scheduler() -> None:
 
 
 async def fire_dose_reminder(dose_time_id: int) -> None:
-    """Fire one dose reminder. PHASE 3: logs only. PHASE 4 replaces the body to send
-    the Telegram reminder + "Taken" button + create/lookup the DoseLog.
+    """Fire one dose reminder (Phase 4): create a DoseLog, send the Telegram reminder
+    with the "✅ Đã uống" button, and schedule the missed-check follow-up.
 
     MUST stay a top-level module function with a picklable int arg (persistence
-    constraint) -- do NOT close over the Application or an ORM object. Runs on PTB's
-    own asyncio loop via the default AsyncIOExecutor (no run_coroutine_threadsafe)."""
-    logger.info("Dose reminder fired for dose_time_id=%s (Phase 4 sends the message)", dose_time_id)
+    constraint, plan R3) -- do NOT close over the Application or an ORM object. Runs
+    on PTB's own asyncio loop via the default AsyncIOExecutor."""
+    # Deferred import (sanctioned Phase-4 seam): keeps this module's TOP-LEVEL import
+    # list free of a hard notifier dependency (plan Scope / decoupling seam).
+    from bot.services import notifier
+
+    async with AsyncSessionLocal() as session:
+        dose_time = await get_dose_time_for_reminder(session, dose_time_id)
+        if dose_time is None:
+            logger.warning("fire_dose_reminder: dose_time %s not found; skipping", dose_time_id)
+            return
+        medication = dose_time.medication
+        if medication is None or not medication.is_active:
+            # Defensive: the discard path normally removes this job; skip if it slipped through.
+            logger.info("fire_dose_reminder: dose_time %s medication inactive/missing; skipping", dose_time_id)
+            return
+
+        dose_log = await create_dose_log(session, dose_time_id, datetime.now())
+        chat_id = medication.user.telegram_chat_id
+        text = notifier.format_reminder_text(medication.name, medication.dosage, medication.meal_relation)
+
+    # Send OUTSIDE the session block (no DB handle needed for the send).
+    await notifier.send_dose_reminder(chat_id, dose_log.id, text)   # try/except TelegramError is INSIDE (plan R5)
+
+    # Schedule the missed-check regardless of send success (a dose we couldn't remind
+    # about still becomes 'missed' after grace). Called from inside this coroutine is
+    # safe -- add_job just persists to the jobstore and returns (plan point 4).
+    run_date = datetime.now(ZoneInfo(settings.DEFAULT_TIMEZONE)) + timedelta(
+        minutes=settings.MISSED_DOSE_GRACE_MINUTES
+    )
+    scheduler.add_job(
+        check_missed_dose,
+        trigger=DateTrigger(run_date=run_date),
+        id=f"missed:{dose_log.id}",
+        args=[dose_log.id],                                    # picklable int ONLY (R3)
+        replace_existing=True,                                 # no ConflictingIdError
+        misfire_grace_time=settings.MISFIRE_GRACE_TIME_SECONDS,
+    )
+    logger.info("Fired reminder for dose_time %s (dose_log %s); missed-check at %s", dose_time_id, dose_log.id, run_date)
+
+
+async def check_missed_dose(dose_log_id: int) -> None:
+    """One-shot follow-up: mark a still-pending DoseLog 'missed' after the grace period.
+
+    MUST stay a top-level module function with a picklable int arg (plan R3) -- do NOT
+    make it a nested/local function, partial, or lambda. Idempotent AND race-free (plan
+    R2): `mark_dose_missed` performs the pending-check and the flip as a single
+    conditional UPDATE, so a Taken tap racing this check can never be un-taken by a
+    stale read-then-write. Sends no message. The one-shot DateTrigger job auto-removes
+    itself after firing."""
+    async with AsyncSessionLocal() as session:
+        dose_log = await mark_dose_missed(session, dose_log_id)
+        if dose_log is None:
+            logger.info("check_missed_dose: dose_log %s missing or no longer pending; no change", dose_log_id)
+            return
+        logger.info("Marked dose_log %s missed (grace elapsed)", dose_log_id)
 
 
 async def schedule_prescription_reminders(session: AsyncSession, prescription_id: int) -> None:

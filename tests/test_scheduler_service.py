@@ -7,14 +7,20 @@ pattern as `tests/test_repository.py`.
 """
 
 import pickle
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
+from unittest.mock import AsyncMock
 
 import pytest_asyncio
 from apscheduler.jobstores.memory import MemoryJobStore
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.date import DateTrigger
+from sqlalchemy import select
 
+from bot.config import settings
+from bot.db.models import DoseLog
 from bot.db.repository import (
     MedicationSpec,
+    create_dose_log,
     create_prescription_with_medications,
     get_or_create_user,
     get_prescription_for_scheduling,
@@ -22,9 +28,11 @@ from bot.db.repository import (
 from bot.services import scheduler_service
 from bot.services.scheduler_service import (
     cancel_prescription_reminders,
+    check_missed_dose,
     fire_dose_reminder,
     schedule_prescription_reminders,
 )
+from tests.test_prescription_handler import _SessionLocalStub
 
 
 @pytest_asyncio.fixture
@@ -175,29 +183,160 @@ async def test_cancel_noop_when_never_scheduled(test_scheduler, session):
     assert test_scheduler.get_jobs() == []
 
 
-# --- Fire stub + seam (Phase 3b) ----------------------------------------------------------
+# --- Fire body (Phase 4e) -----------------------------------------------------------------
 
 
-async def test_fire_dose_reminder_logs_only(caplog):
-    with caplog.at_level("INFO"):
-        result = await fire_dose_reminder(1)
-    assert result is None
-    assert any("Dose reminder fired" in record.message for record in caplog.records)
+async def test_fire_creates_dose_log_and_sends(monkeypatch, test_scheduler, session):
+    prescription = await _seed(session, chat_id=42)
+    dose_time = prescription.medications[0].dose_times[0]
+    monkeypatch.setattr(scheduler_service, "AsyncSessionLocal", _SessionLocalStub(session))
+    send_spy = AsyncMock(return_value=True)
+    monkeypatch.setattr("bot.services.notifier.send_dose_reminder", send_spy)
+
+    await fire_dose_reminder(dose_time.id)
+
+    result = await session.execute(select(DoseLog).where(DoseLog.dose_time_id == dose_time.id))
+    dose_logs = result.scalars().all()
+    assert len(dose_logs) == 1
+    assert dose_logs[0].status == "pending"
+
+    send_spy.assert_awaited_once()
+    call_args = send_spy.call_args[0]
+    assert call_args[0] == 42
+    assert call_args[1] == dose_logs[0].id
+    assert call_args[2].startswith("⏰ Đến giờ uống: Amoxicillin")
 
 
-def test_scheduler_service_has_no_notifier_or_stats_import():
-    """mirrors Phase-2's test_confirm_does_not_touch_scheduler."""
+async def test_fire_schedules_missed_check(monkeypatch, test_scheduler, session):
+    prescription = await _seed(session)
+    dose_time = prescription.medications[0].dose_times[0]
+    monkeypatch.setattr(scheduler_service, "AsyncSessionLocal", _SessionLocalStub(session))
+    monkeypatch.setattr("bot.services.notifier.send_dose_reminder", AsyncMock(return_value=True))
+
+    await fire_dose_reminder(dose_time.id)
+
+    result = await session.execute(select(DoseLog).where(DoseLog.dose_time_id == dose_time.id))
+    dose_log = result.scalars().one()
+
+    job = test_scheduler.get_job(f"missed:{dose_log.id}")
+    assert job is not None
+    assert isinstance(job.trigger, DateTrigger)
+    run_date = job.trigger.run_date
+    # Compare in the SAME tz-aware frame the fire code uses (plan R7) -- comparing
+    # naive local `datetime.now()` against a Ho_Chi_Minh-anchored run_date would be
+    # wrong whenever the test-runner's system tz differs from DEFAULT_TIMEZONE.
+    expected = datetime.now(run_date.tzinfo) + timedelta(minutes=settings.MISSED_DOSE_GRACE_MINUTES)
+    assert abs((run_date - expected).total_seconds()) < 10
+
+
+async def test_fire_skips_inactive_medication(monkeypatch, test_scheduler, session):
+    prescription = await _seed(session)
+    medication = prescription.medications[0]
+    medication.is_active = False
+    await session.commit()
+    dose_time = medication.dose_times[0]
+    monkeypatch.setattr(scheduler_service, "AsyncSessionLocal", _SessionLocalStub(session))
+    send_spy = AsyncMock(return_value=True)
+    monkeypatch.setattr("bot.services.notifier.send_dose_reminder", send_spy)
+
+    await fire_dose_reminder(dose_time.id)
+
+    result = await session.execute(select(DoseLog).where(DoseLog.dose_time_id == dose_time.id))
+    assert result.scalars().all() == []
+    send_spy.assert_not_awaited()
+    assert test_scheduler.get_jobs() == []
+
+
+async def test_fire_continues_when_send_fails(monkeypatch, test_scheduler, session):
+    prescription = await _seed(session)
+    dose_time = prescription.medications[0].dose_times[0]
+    monkeypatch.setattr(scheduler_service, "AsyncSessionLocal", _SessionLocalStub(session))
+    monkeypatch.setattr("bot.services.notifier.send_dose_reminder", AsyncMock(return_value=False))
+
+    await fire_dose_reminder(dose_time.id)
+
+    result = await session.execute(select(DoseLog).where(DoseLog.dose_time_id == dose_time.id))
+    dose_log = result.scalars().one()
+    assert test_scheduler.get_job(f"missed:{dose_log.id}") is not None
+
+
+# --- Missed-check (Phase 4e) ---------------------------------------------------------------
+
+
+async def test_check_missed_dose_marks_pending_missed(monkeypatch, session):
+    prescription = await _seed(session)
+    dose_time = prescription.medications[0].dose_times[0]
+    dose_log = await create_dose_log(session, dose_time.id, datetime.now())
+    monkeypatch.setattr(scheduler_service, "AsyncSessionLocal", _SessionLocalStub(session))
+
+    await check_missed_dose(dose_log.id)
+
+    refreshed = await session.get(DoseLog, dose_log.id)
+    assert refreshed.status == "missed"
+
+
+async def test_check_missed_dose_idempotent_when_taken(monkeypatch, session):
+    prescription = await _seed(session)
+    dose_time = prescription.medications[0].dose_times[0]
+    dose_log = await create_dose_log(session, dose_time.id, datetime.now())
+    dose_log.status = "taken"
+    await session.commit()
+    monkeypatch.setattr(scheduler_service, "AsyncSessionLocal", _SessionLocalStub(session))
+
+    await check_missed_dose(dose_log.id)
+
+    refreshed = await session.get(DoseLog, dose_log.id)
+    assert refreshed.status == "taken"
+
+
+async def test_check_missed_dose_missing_is_noop(monkeypatch, session):
+    monkeypatch.setattr(scheduler_service, "AsyncSessionLocal", _SessionLocalStub(session))
+    await check_missed_dose(999999)   # must not raise
+
+
+async def test_missed_job_callback_is_top_level_and_picklable(monkeypatch, test_scheduler, session):
+    prescription = await _seed(session)
+    dose_time = prescription.medications[0].dose_times[0]
+    monkeypatch.setattr(scheduler_service, "AsyncSessionLocal", _SessionLocalStub(session))
+    monkeypatch.setattr("bot.services.notifier.send_dose_reminder", AsyncMock(return_value=True))
+
+    await fire_dose_reminder(dose_time.id)
+
+    result = await session.execute(select(DoseLog).where(DoseLog.dose_time_id == dose_time.id))
+    dose_log = result.scalars().one()
+
+    job = test_scheduler.get_job(f"missed:{dose_log.id}")
+    assert job.func is scheduler_service.check_missed_dose
+    assert job.args == (dose_log.id,)
+    pickle.dumps(job)
+
+
+def test_scheduler_service_defers_notifier_import():
+    """Retargeted (Phase 4, plan R6): notifier is now a DEFERRED import inside
+    fire_dose_reminder -- module-top stays free of it. stats stays absent everywhere."""
     import ast
 
     with open(scheduler_service.__file__, encoding="utf-8") as fh:
-        tree = ast.parse(fh.read())
+        source = fh.read()
+        tree = ast.parse(source)
 
-    imported_modules: set[str] = set()
+    top_level_modules: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            top_level_modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            top_level_modules.add(node.module)
+            top_level_modules.update(alias.name for alias in node.names)
+
+    assert not any("notifier" in module for module in top_level_modules)
+
+    all_modules: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            imported_modules.update(alias.name for alias in node.names)
+            all_modules.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
-            imported_modules.add(node.module)
+            all_modules.add(node.module)
+            all_modules.update(alias.name for alias in node.names)
 
-    assert not any("notifier" in module for module in imported_modules)
-    assert not any("stats" in module for module in imported_modules)
+    assert not any("stats" in module for module in all_modules)
+    assert any("notifier" in module for module in all_modules)   # deferred import inside fire_dose_reminder

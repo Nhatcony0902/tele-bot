@@ -4,13 +4,17 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Mess
 
 from bot.config import settings
 from bot.handlers.confirm import handle_confirm_callback
+from bot.handlers.dose_log import handle_dose_log_callback
 from bot.handlers.prescription import handle_prescription_photo
 from bot.handlers.start import start
+from bot.services.notifier import set_bot
 from bot.services.scheduler_service import shutdown_scheduler, start_scheduler
 
 
 async def _on_startup(application: Application) -> None:
-    """post_init hook: the asyncio loop is running now, so it is safe to start the scheduler."""
+    """post_init hook: the asyncio loop is running now, so it is safe to start the
+    scheduler AND to cache the live Bot handle for the reminder jobs."""
+    set_bot(application.bot)     # NEW (Phase 4): cache the process-lifetime Bot for fire_dose_reminder
     start_scheduler()
 
 
@@ -30,6 +34,7 @@ def build_application() -> Application:
     application.add_handler(CommandHandler("start", start))
     application.add_handler(MessageHandler(filters.PHOTO, handle_prescription_photo))
     application.add_handler(CallbackQueryHandler(handle_confirm_callback, pattern=r"^rx:"))
+    application.add_handler(CallbackQueryHandler(handle_dose_log_callback, pattern=r"^dl:"))   # NEW (Phase 4)
     return application
 
 
