@@ -7,8 +7,9 @@ photo-handler reply to a `CallbackQueryHandler`. This module is the SSOT for the
 message is edited via `query.message.text` (the already-rendered summary)
 rather than re-rendering with `format_summary`.
 
-Non-goals (enforced): no import of `bot/services/scheduler_service.py` or
-`notifier.py` -- confirm/discard only flip DB status (Phase 3/4 territory).
+Non-goals (enforced): no import of `bot/services/notifier.py` or
+`bot/handlers/stats.py` -- confirm schedules reminder jobs (Phase 3) but does NOT
+send the reminder message / "Taken" button (Phase 4) or compute stats (Phase 5).
 """
 
 import logging
@@ -23,6 +24,10 @@ from bot.db.repository import (
     get_prescription_with_medications,
 )
 from bot.db.session import AsyncSessionLocal
+from bot.services.scheduler_service import (
+    cancel_prescription_reminders,
+    schedule_prescription_reminders,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -104,9 +109,11 @@ async def handle_confirm_callback(update: Update, context: ContextTypes.DEFAULT_
 
             if action == _ACTION_CONFIRM:
                 await confirm_prescription(session, prescription_id)
+                await schedule_prescription_reminders(session, prescription_id)   # NEW (Phase 3)
                 marker = "✅ Confirmed"
             elif action == _ACTION_DISCARD:
                 await discard_prescription(session, prescription_id)
+                await cancel_prescription_reminders(session, prescription_id)     # NEW (Phase 3)
                 marker = "🗑️ Discarded"
             else:
                 # Unknown action that still matched the "rx:" registration prefix.

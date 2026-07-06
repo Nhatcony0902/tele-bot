@@ -8,6 +8,7 @@ Telegram server. Reuses `_SessionLocalStub` from `tests.test_prescription_handle
 from datetime import time
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 from sqlalchemy import select
 
 from bot.db.models import Medication, Prescription
@@ -21,6 +22,16 @@ from bot.db.repository import (
 )
 from bot.handlers import confirm as confirm_handler
 from tests.test_prescription_handler import _SessionLocalStub
+
+
+@pytest.fixture(autouse=True)
+def _stub_scheduler(monkeypatch):
+    """Stub the scheduler calls in every confirm/discard test so none of them touch
+    a real jobstore (plan R2). Tests that assert scheduling behavior itself
+    (test_confirm_schedules_reminders / test_discard_cancels_reminders) install
+    their own spy via monkeypatch, which overrides this fixture's default."""
+    monkeypatch.setattr(confirm_handler, "schedule_prescription_reminders", AsyncMock())
+    monkeypatch.setattr(confirm_handler, "cancel_prescription_reminders", AsyncMock())
 
 
 async def _seed(session, chat_id: int = 42) -> Prescription:
@@ -194,8 +205,35 @@ async def test_edit_action_prompts_resend_and_keeps_status(monkeypatch, session)
     update.callback_query.answer.assert_called_once()
 
 
-async def test_confirm_does_not_touch_scheduler():
-    """req #6: confirm.py must import neither scheduler_service nor notifier."""
+async def test_confirm_schedules_reminders(monkeypatch, session):
+    """Phase 3 (R2): confirm now calls schedule_prescription_reminders."""
+    prescription = await _seed(session)
+    monkeypatch.setattr(confirm_handler, "AsyncSessionLocal", _SessionLocalStub(session))
+    spy = AsyncMock()
+    monkeypatch.setattr(confirm_handler, "schedule_prescription_reminders", spy)
+
+    update = _make_callback_update(f"rx:confirm:{prescription.id}")
+    await confirm_handler.handle_confirm_callback(update, _make_context())
+
+    spy.assert_awaited_once_with(session, prescription.id)
+
+
+async def test_discard_cancels_reminders(monkeypatch, session):
+    """Phase 3 (R2): discard now calls cancel_prescription_reminders."""
+    prescription = await _seed(session)
+    monkeypatch.setattr(confirm_handler, "AsyncSessionLocal", _SessionLocalStub(session))
+    spy = AsyncMock()
+    monkeypatch.setattr(confirm_handler, "cancel_prescription_reminders", spy)
+
+    update = _make_callback_update(f"rx:discard:{prescription.id}")
+    await confirm_handler.handle_confirm_callback(update, _make_context())
+
+    spy.assert_awaited_once_with(session, prescription.id)
+
+
+def test_confirm_does_not_touch_notifier_or_stats():
+    """req #6 (Phase 3 update): confirm.py must import neither notifier nor stats
+    (scheduler_service is now a legitimate import — Phase 3 wires it in)."""
     import ast
 
     import bot.handlers.confirm as confirm_module
@@ -210,5 +248,5 @@ async def test_confirm_does_not_touch_scheduler():
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported_modules.add(node.module)
 
-    assert not any("scheduler_service" in module for module in imported_modules)
     assert not any("notifier" in module for module in imported_modules)
+    assert not any("stats" in module for module in imported_modules)

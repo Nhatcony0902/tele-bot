@@ -6,10 +6,27 @@ from bot.config import settings
 from bot.handlers.confirm import handle_confirm_callback
 from bot.handlers.prescription import handle_prescription_photo
 from bot.handlers.start import start
+from bot.services.scheduler_service import shutdown_scheduler, start_scheduler
+
+
+async def _on_startup(application: Application) -> None:
+    """post_init hook: the asyncio loop is running now, so it is safe to start the scheduler."""
+    start_scheduler()
+
+
+async def _on_shutdown(application: Application) -> None:
+    """post_shutdown hook: stop the scheduler as the bot tears down."""
+    shutdown_scheduler()
 
 
 def build_application() -> Application:
-    application = Application.builder().token(settings.BOT_TOKEN).build()
+    application = (
+        Application.builder()
+        .token(settings.BOT_TOKEN)
+        .post_init(_on_startup)
+        .post_shutdown(_on_shutdown)
+        .build()
+    )
     application.add_handler(CommandHandler("start", start))
     application.add_handler(MessageHandler(filters.PHOTO, handle_prescription_photo))
     application.add_handler(CallbackQueryHandler(handle_confirm_callback, pattern=r"^rx:"))

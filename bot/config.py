@@ -13,6 +13,8 @@ class Settings(BaseSettings):
     DATABASE_URL: str
     DEFAULT_TIMEZONE: str = "Asia/Ho_Chi_Minh"
     VISION_MODEL: str = "claude-sonnet-4-5"  # D1 — verify exact ID at implement time
+    JOBS_DATABASE_URL: str = "sqlite:///jobs.sqlite"   # APScheduler SQLAlchemyJobStore — SYNC sqlite, SEPARATE from DATABASE_URL
+    MISFIRE_GRACE_TIME_SECONDS: int = 3600             # generous: a late medication reminder is still valuable (not the ~1s default)
 
 
 settings = Settings()

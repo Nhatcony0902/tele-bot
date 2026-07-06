@@ -124,6 +124,23 @@ async def get_prescription_with_medications(
     return result.scalar_one_or_none()
 
 
+async def get_prescription_for_scheduling(
+    session: AsyncSession, prescription_id: int
+) -> Prescription | None:
+    """Load a Prescription with its `medications` and each medication's `dose_times`
+    eager-loaded, for the scheduler to build one CronTrigger job per DoseTime.
+
+    Distinct from `get_prescription_with_medications` (which loads `user` for the
+    ownership check, not dose_times) — scheduling needs dose_times + each
+    medication's start_date/duration_days, not the user. Returns None if absent."""
+    result = await session.execute(
+        select(Prescription)
+        .where(Prescription.id == prescription_id)
+        .options(selectinload(Prescription.medications).selectinload(Medication.dose_times))
+    )
+    return result.scalar_one_or_none()
+
+
 async def confirm_prescription(session: AsyncSession, prescription_id: int) -> Prescription | None:
     """Flip status pending_confirm -> confirmed and commit. Returns the refreshed
     Prescription, or None if not found. Does NOT schedule anything (Phase 3/4)."""
