@@ -31,9 +31,11 @@ from apscheduler.triggers.date import DateTrigger
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.config import settings
+from bot.db.models import Medication
 from bot.db.repository import (
     create_dose_log,
     get_dose_time_for_reminder,
+    get_medication_for_scheduling,
     get_prescription_for_scheduling,
     mark_dose_missed,
 )
@@ -130,6 +132,42 @@ async def check_missed_dose(dose_log_id: int) -> None:
         logger.info("Marked dose_log %s missed (grace elapsed)", dose_log_id)
 
 
+def _schedule_one_medication(medication: Medication) -> None:
+    """Create/replace one recurring CronTrigger reminder job per DoseTime of `medication`,
+    persisting each job id on DoseTime.apscheduler_job_id. Extracted from
+    schedule_prescription_reminders's per-medication loop body (Phase 6b) so
+    schedule_medication_reminders can reuse the identical start/end-date + misfire-grace
+    construction without duplicating it. Caller commits; this function only mutates in-memory
+    ORM attributes + calls scheduler.add_job."""
+    start = medication.start_date or date.today()
+    if medication.duration_days is not None:
+        # off-by-one: last fire is DAY duration_days, so end on start + (duration-1) days.
+        end_date = datetime.combine(start + timedelta(days=medication.duration_days - 1), time.max)
+    else:
+        end_date = None  # indefinite
+
+    start_date = datetime.combine(start, time.min)
+
+    for dose_time in medication.dose_times:
+        job_id = _reminder_job_id(dose_time.id)
+        trigger = CronTrigger(
+            hour=dose_time.time_of_day.hour,
+            minute=dose_time.time_of_day.minute,
+            start_date=start_date,
+            end_date=end_date,
+            timezone=settings.DEFAULT_TIMEZONE,
+        )
+        scheduler.add_job(
+            fire_dose_reminder,
+            trigger=trigger,
+            id=job_id,
+            args=[dose_time.id],                       # picklable int ONLY (R1)
+            replace_existing=True,                     # no ConflictingIdError on reschedule (R7)
+            misfire_grace_time=settings.MISFIRE_GRACE_TIME_SECONDS,  # generous (R8)
+        )
+        dose_time.apscheduler_job_id = job_id
+
+
 async def schedule_prescription_reminders(session: AsyncSession, prescription_id: int) -> None:
     """Create/replace one recurring CronTrigger reminder job per DoseTime of a
     confirmed prescription, and persist each job id on DoseTime.apscheduler_job_id.
@@ -142,36 +180,28 @@ async def schedule_prescription_reminders(session: AsyncSession, prescription_id
         return
 
     for medication in prescription.medications:
-        start = medication.start_date or date.today()
-        if medication.duration_days is not None:
-            # off-by-one: last fire is DAY duration_days, so end on start + (duration-1) days.
-            end_date = datetime.combine(start + timedelta(days=medication.duration_days - 1), time.max)
-        else:
-            end_date = None  # indefinite
-
-        start_date = datetime.combine(start, time.min)
-
-        for dose_time in medication.dose_times:
-            job_id = _reminder_job_id(dose_time.id)
-            trigger = CronTrigger(
-                hour=dose_time.time_of_day.hour,
-                minute=dose_time.time_of_day.minute,
-                start_date=start_date,
-                end_date=end_date,
-                timezone=settings.DEFAULT_TIMEZONE,
-            )
-            scheduler.add_job(
-                fire_dose_reminder,
-                trigger=trigger,
-                id=job_id,
-                args=[dose_time.id],                       # picklable int ONLY (R1)
-                replace_existing=True,                     # no ConflictingIdError on reschedule (R7)
-                misfire_grace_time=settings.MISFIRE_GRACE_TIME_SECONDS,  # generous (R8)
-            )
-            dose_time.apscheduler_job_id = job_id
+        _schedule_one_medication(medication)
 
     await session.commit()
     logger.info("Scheduled reminders for prescription %s", prescription_id)
+
+
+async def schedule_medication_reminders(session: AsyncSession, medication_id: int) -> None:
+    """Create/replace one recurring CronTrigger reminder job per DoseTime for ONE medication
+    (not its whole prescription) via the shared _schedule_one_medication helper. Used after
+    /editmed changes a DoseTime's time_of_day (plan R4) -- caller is expected to have already
+    called cancel_medication_reminders (or rely on replace_existing=True for jobs whose id is
+    unchanged; the DB commit from update_dose_time must happen BEFORE this runs so the rebuilt
+    CronTrigger reflects the new time). Logs + returns quietly if the medication is missing."""
+    medication = await get_medication_for_scheduling(session, medication_id)
+    if medication is None:
+        logger.warning("schedule_medication_reminders: medication %s not found", medication_id)
+        return
+
+    _schedule_one_medication(medication)
+
+    await session.commit()
+    logger.info("Scheduled reminders for medication %s", medication_id)
 
 
 async def cancel_prescription_reminders(session: AsyncSession, prescription_id: int) -> None:
@@ -196,3 +226,26 @@ async def cancel_prescription_reminders(session: AsyncSession, prescription_id: 
 
     await session.commit()
     logger.info("Cancelled reminders for prescription %s", prescription_id)
+
+
+async def cancel_medication_reminders(session: AsyncSession, medication_id: int) -> None:
+    """Remove every scheduled reminder job for one medication's dose_times and null the stored
+    ids. Mirrors cancel_prescription_reminders but scoped via get_medication_for_scheduling
+    instead of get_prescription_for_scheduling. Guards remove_job against JobLookupError so
+    cancelling an unscheduled or already-cleared medication never raises."""
+    medication = await get_medication_for_scheduling(session, medication_id)
+    if medication is None:
+        logger.warning("cancel_medication_reminders: medication %s not found", medication_id)
+        return
+
+    for dose_time in medication.dose_times:
+        if dose_time.apscheduler_job_id is None:
+            continue
+        try:
+            scheduler.remove_job(dose_time.apscheduler_job_id)
+        except JobLookupError:
+            logger.info("Job %s already gone; nulling stored id", dose_time.apscheduler_job_id)
+        dose_time.apscheduler_job_id = None
+
+    await session.commit()
+    logger.info("Cancelled reminders for medication %s", medication_id)

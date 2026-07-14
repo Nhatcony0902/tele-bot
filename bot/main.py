@@ -5,6 +5,7 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Mess
 from bot.config import settings
 from bot.handlers.confirm import handle_confirm_callback
 from bot.handlers.dose_log import handle_dose_log_callback
+from bot.handlers.medications import editmed, handle_medication_callback, medications
 from bot.handlers.prescription import handle_prescription_photo
 from bot.handlers.start import start
 from bot.handlers.stats import stats
@@ -34,9 +35,12 @@ def build_application() -> Application:
     )
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("stats", stats))   # NEW (Phase 5)
+    application.add_handler(CommandHandler("medications", medications))   # NEW (Phase 6)
+    application.add_handler(CommandHandler("editmed", editmed))           # NEW (Phase 6)
     application.add_handler(MessageHandler(filters.PHOTO, handle_prescription_photo))
     application.add_handler(CallbackQueryHandler(handle_confirm_callback, pattern=r"^rx:"))
     application.add_handler(CallbackQueryHandler(handle_dose_log_callback, pattern=r"^dl:"))   # NEW (Phase 4)
+    application.add_handler(CallbackQueryHandler(handle_medication_callback, pattern=r"^med:"))   # NEW (Phase 6)
     return application
 
 
