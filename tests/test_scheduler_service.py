@@ -24,12 +24,15 @@ from bot.db.repository import (
     create_prescription_with_medications,
     get_or_create_user,
     get_prescription_for_scheduling,
+    update_dose_time,
 )
 from bot.services import scheduler_service
 from bot.services.scheduler_service import (
+    cancel_medication_reminders,
     cancel_prescription_reminders,
     check_missed_dose,
     fire_dose_reminder,
+    schedule_medication_reminders,
     schedule_prescription_reminders,
 )
 from tests.test_prescription_handler import _SessionLocalStub
@@ -180,6 +183,89 @@ async def test_cancel_noop_when_never_scheduled(test_scheduler, session):
     for medication in prescription.medications:
         for dose_time in medication.dose_times:
             assert dose_time.apscheduler_job_id is None
+    assert test_scheduler.get_jobs() == []
+
+
+# --- Medication-scoped schedule / cancel (Phase 6b) --------------------------------------
+
+
+async def _seed_two_meds(session, chat_id=42):
+    """A confirmed prescription with TWO medications, so medication-scoping can be proven
+    (a bug that scheduled/cancelled the whole prescription would touch both)."""
+    user = await get_or_create_user(session, chat_id)
+    rx = await create_prescription_with_medications(
+        session, user.id, None, None,
+        [
+            MedicationSpec(name="Amoxicillin", dosage="500mg", dose_times=[time(8, 0), time(20, 0)]),
+            MedicationSpec(name="Ibuprofen", dosage="200mg", dose_times=[time(12, 0)]),
+        ],
+    )
+    return rx.medications[0], rx.medications[1]
+
+
+async def test_schedule_medication_reminders_creates_jobs_for_one_medication(test_scheduler, session):
+    med0, med1 = await _seed_two_meds(session)
+    await schedule_medication_reminders(session, med0.id)
+
+    for dose_time in med0.dose_times:
+        assert test_scheduler.get_job(f"dose:{dose_time.id}") is not None
+    # med1 was NOT scheduled -- proves the scoping is real, not whole-prescription.
+    for dose_time in med1.dose_times:
+        assert test_scheduler.get_job(f"dose:{dose_time.id}") is None
+
+
+async def test_cancel_medication_reminders_removes_only_that_medications_jobs(test_scheduler, session):
+    med0, med1 = await _seed_two_meds(session)
+    await schedule_medication_reminders(session, med0.id)
+    await schedule_medication_reminders(session, med1.id)
+
+    await cancel_medication_reminders(session, med0.id)
+
+    for dose_time in med0.dose_times:
+        assert test_scheduler.get_job(f"dose:{dose_time.id}") is None
+        assert dose_time.apscheduler_job_id is None
+    for dose_time in med1.dose_times:
+        assert test_scheduler.get_job(f"dose:{dose_time.id}") is not None
+        assert dose_time.apscheduler_job_id is not None
+
+
+async def test_cancel_medication_reminders_safe_when_job_missing(test_scheduler, session):
+    med0, _ = await _seed_two_meds(session)
+    await schedule_medication_reminders(session, med0.id)
+    test_scheduler.remove_job(f"dose:{med0.dose_times[0].id}")   # manually remove one
+
+    await cancel_medication_reminders(session, med0.id)   # must not raise
+
+    for dose_time in med0.dose_times:
+        assert dose_time.apscheduler_job_id is None
+
+
+async def test_cancel_medication_reminders_noop_when_never_scheduled(test_scheduler, session):
+    med0, _ = await _seed_two_meds(session)
+    await cancel_medication_reminders(session, med0.id)   # must not raise
+    assert test_scheduler.get_jobs() == []
+
+
+async def test_schedule_medication_reminders_rebuilds_trigger_with_new_time(test_scheduler, session):
+    """Plan R4 -- editing a dose time then rescheduling must rebuild the CronTrigger at the NEW
+    wall-clock time, not the old one."""
+    med0, _ = await _seed_two_meds(session)
+    await schedule_medication_reminders(session, med0.id)
+
+    dose_time = med0.dose_times[0]  # originally 08:00
+    await update_dose_time(session, dose_time.id, time(9, 30))
+    await cancel_medication_reminders(session, med0.id)
+    await schedule_medication_reminders(session, med0.id)
+
+    job = test_scheduler.get_job(f"dose:{dose_time.id}")
+    assert job is not None
+    fields = {f.name: str(f) for f in job.trigger.fields}
+    assert fields["hour"] == "9"
+    assert fields["minute"] == "30"
+
+
+async def test_schedule_medication_reminders_missing_medication_is_noop(test_scheduler, session):
+    await schedule_medication_reminders(session, 999999)   # must not raise
     assert test_scheduler.get_jobs() == []
 
 

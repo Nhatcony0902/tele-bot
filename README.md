@@ -1,6 +1,6 @@
 # Telegram Medication Reminder Bot
 
-A Telegram bot that reads prescriptions from photos, schedules dose reminders around meal times, and tracks adherence. Phase 0 (bootstrap), Phase 1 (vision extraction), Phase 2 (Confirm/Edit/Discard), Phase 3 (APScheduler-backed dose-reminder scheduling), Phase 4 (the notifier: sending the Telegram reminder + "Taken" button + missed-dose detection), and Phase 5 (`/stats`: overall + per-medication adherence % over a trailing 7-day or, via `/stats month`, 30-day window) are implemented.
+A Telegram bot that reads prescriptions from photos, schedules dose reminders around meal times, and tracks adherence. Phase 0 (bootstrap), Phase 1 (vision extraction), Phase 2 (Confirm/Edit/Discard), Phase 3 (APScheduler-backed dose-reminder scheduling), Phase 4 (the notifier: sending the Telegram reminder + "Taken" button + missed-dose detection), Phase 5 (`/stats`: overall + per-medication adherence % over a trailing 7-day or, via `/stats month`, 30-day window), and Phase 6 (medication management: `/medications` lists active meds with a Delete button that soft-deletes and cancels its reminder jobs, and `/editmed <id> dosage <text>` / `/editmed <id> time <dose_time_id> <HH:MM>` edits a medication's dosage text or reschedules a dose time) are implemented.
 
 ## Running
 
